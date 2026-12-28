@@ -96,11 +96,17 @@ namespace AsmTool
 								Console.WriteLine($"Flash chip : {c.Name}");
 								Console.WriteLine($"JEDEC ID   : {c.Jedec0:X2} {c.Jedec1:X2} {c.Jedec2:X2}");
 								Console.WriteLine($"Capacity   : {c.CapacityKb} KB ({c.CapacityKb * 1024} bytes)");
+								string? ver = null;
 								try {
-									string? ver = sata.ReadFirmwareVersion(c.CapacityKb * 1024);
+									ver = sata.ReadFirmwareVersion(c.CapacityKb * 1024);
 									Console.WriteLine($"Firmware   : {(ver ?? "(version block not found)")}");
 								} catch (Exception ex) {
 									Console.Error.WriteLine($"Firmware   : (read error: {ex.Message})");
+								}
+								string? active = sata.ReadActiveVersion();
+								Console.WriteLine($"Active FW  : {(active ?? "(not reported)")}");
+								if (ver != null && active != null && ver != active) {
+									Console.WriteLine("             NOTE: the firmware running on the controller differs from the firmware in the flash chip.");
 								}
 								Console.WriteLine($"BAR0 base  : 0x{sata.BaseAddress:X8}");
 							}

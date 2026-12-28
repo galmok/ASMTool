@@ -34,6 +34,17 @@ namespace AsmTool
 		const byte READ_ID_OPCODE = 0x9F;
 		const byte READ_ID_FALLBACK_OPCODE = 0xAB;
 
+		/// <summary>
+		/// PCI configuration-space offset of the vendor-specific register block
+		/// through which the firmware running on the controller publishes its own
+		/// version (six bytes, YYMMDD-build-rev, e.g. 19 06 06 FF F0 00).
+		/// The block lives in controller registers rather than in the SPI flash, so
+		/// it reflects the firmware that is actually executing: the image stored in
+		/// the flash chip and the controller's built-in fallback firmware can be
+		/// reported as different versions.
+		/// </summary>
+		public const uint ActiveVersionCfgOffset = 0xF0;
+
 		const int WAIT_BUSY_TIMEOUT_MS = 64;
 		const int GRANT_POLL_TIMEOUT_TICKS = 3;   // units of (ms / 64)
 		const int CHUNK_SIZE = 4096;
@@ -536,6 +547,39 @@ namespace AsmTool
 				offset += (uint)n;
 			}
 			return null;
+		}
+
+		/// <summary>
+		/// Reads the version of the firmware currently running on the controller
+		/// from its vendor-specific register block in PCI configuration space
+		/// (see <see cref="ActiveVersionCfgOffset"/>). Returns the formatted
+		/// version (e.g. "190606-FFF0-00"), or <c>null</c> when the controller
+		/// does not report one.
+		/// </summary>
+		public string? ReadActiveVersion() {
+			byte[] vb = new byte[AsmSataFwVersion.VersionLen];
+			for (int i = 0; i < vb.Length; i++) {
+				vb[i] = io.PCI_Read_BYTE(bus, dev, func, ActiveVersionCfgOffset + (uint)i);
+			}
+
+			bool allZero = true, allFf = true;
+			foreach (byte b in vb) {
+				if (b != 0x00) {
+					allZero = false;
+				}
+				if (b != 0xFF) {
+					allFf = false;
+				}
+			}
+			if (allZero || allFf) {
+				return null;
+			}
+
+			ulong v = 0;
+			foreach (byte b in vb) {
+				v = (v << 8) | b;
+			}
+			return AsmSataFwVersion.Format(v);
 		}
 	}
 }
