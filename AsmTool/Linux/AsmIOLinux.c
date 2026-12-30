@@ -1,12 +1,11 @@
 /**
  * Copyright (C) 2019 Stefano Moioli <smxdev4@gmail.com>
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <unistd.h>
-#include <sys/time.h>
-#include <sys/io.h>
+#include <time.h>
 #include <pci/pci.h>
 
 typedef unsigned int uint;
@@ -20,6 +19,15 @@ typedef unsigned char byte;
 
 #define DPRINTF(fmt, ...) \
 	fprintf(stderr, "[%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+
+struct PciDeviceEntry {
+    uint32_t domain;
+    uint32_t bus;
+    uint32_t dev;
+    uint32_t func;
+    uint16_t vendor_id;
+    uint16_t device_id;
+};
 
 struct PciAddr {
     uint32_t bus;
@@ -39,12 +47,21 @@ struct AsmPacket {
 // write is exclusive
 #define WRITE_BIT_FLAG 2
 
+#define WAIT_TIMEOUT_MS 3000
+#define WAIT_FF_LIMIT 10
+
 static struct pci_access *pacc = NULL;
 
+uint UnloadAsmIODriver(){
+    if(pacc){
+        pci_cleanup(pacc);
+        pacc = NULL;
+    }
+    return 1;
+}
+
 void __attribute__((destructor)) dtor(){
-    if(!pacc) return;
-    pci_cleanup(pacc);
-    pacc = NULL;
+    UnloadAsmIODriver();
 }
 
 uint LoadAsmIODriver(){
@@ -58,93 +75,156 @@ uint LoadAsmIODriver(){
     return 1;
 }
 
-uint32_t PCI_Read_DWORD(uint bus, uint dev, uint func, uint offset){
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
-    if(!pdev){
+int PCI_Enumerate_Devices(struct PciDeviceEntry *entries, uint max_entries){
+    struct pci_access *scan_pacc = pci_alloc();
+    if(!scan_pacc){
         return -1;
     }
-    return pci_read_long(pdev, offset);
+    pci_init(scan_pacc);
+    pci_scan_bus(scan_pacc);
+
+    uint count = 0;
+    for(struct pci_dev *d = scan_pacc->devices; d != NULL; d = d->next){
+        pci_fill_info(d, PCI_FILL_IDENT);
+        if(entries && count < max_entries){
+            entries[count].domain = (uint32_t)d->domain;
+            entries[count].bus = d->bus;
+            entries[count].dev = d->dev;
+            entries[count].func = d->func;
+            entries[count].vendor_id = d->vendor_id;
+            entries[count].device_id = d->device_id;
+        }
+        count++;
+    }
+
+    pci_cleanup(scan_pacc);
+    return (int)count;
 }
 
-byte PCI_Read_BYTE(uint bus, uint dev, uint func, uint offset){
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+uint32_t PCI_Read_DWORD(uint domain, uint bus, uint dev, uint func, uint offset){
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
-    return pci_read_byte(pdev, offset);
+    uint32_t val = pci_read_long(pdev, offset);
+    pci_free_dev(pdev);
+    return val;
 }
 
-uint PCI_Write_BYTE(uint bus, uint dev, uint func, uint offset, byte value){
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+byte PCI_Read_BYTE(uint domain, uint bus, uint dev, uint func, uint offset){
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
-    pci_write_byte(pdev, offset, value);
-    return 0;
+    byte val = pci_read_byte(pdev, offset);
+    pci_free_dev(pdev);
+    return val;
 }
 
-uint Wait_Read_Ready(uint bus, uint dev, uint func){
-    byte flag;
-    int cnt = 0;
-
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+int PCI_Write_BYTE(uint domain, uint bus, uint dev, uint func, uint offset, byte value){
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
+    int ok = pci_write_byte(pdev, offset, value);
+    pci_free_dev(pdev);
+    return ok ? 0 : -1;
+}
 
-    for(;cnt < 20000; cnt++){
-        for(
-            flag = pci_read_byte(pdev, ASM_REG_CTRL);;
-            cnt++, flag = pci_read_byte(pdev, ASM_REG_CTRL)
-        ){
-            if(flag == 0xFF){
-                if(++cnt >= 10)
-                    return -2;
+int PCI_Write_DWORD(uint domain, uint bus, uint dev, uint func, uint offset, uint32_t value){
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
+    if(!pdev){
+        return -1;
+    }
+    int ok = pci_write_long(pdev, offset, value);
+    pci_free_dev(pdev);
+    return ok ? 0 : -1;
+}
+
+static uint64_t monotonic_ms(void){
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0){
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int wait_ctrl_flag(struct pci_dev *pdev, byte mask, int expect_set){
+    int ff_count = 0;
+    uint64_t start_ms = monotonic_ms();
+
+    for(;;){
+        byte flag = pci_read_byte(pdev, ASM_REG_CTRL);
+        if(flag == 0xFF){
+            if(++ff_count > WAIT_FF_LIMIT){
+                return -2;
             }
+            continue;
+        }
 
-            if(!(flag & READ_BIT_FLAG))
-                break;
-
-            flag = pci_read_byte(pdev, ASM_REG_CTRL);
-            if(flag & READ_BIT_FLAG){
+        if(((flag & mask) != 0) == expect_set){
+            byte confirm = pci_read_byte(pdev, ASM_REG_CTRL);
+            if(confirm == 0xFF){
+                if(++ff_count > WAIT_FF_LIMIT){
+                    return -2;
+                }
+                continue;
+            }
+            if(((confirm & mask) != 0) == expect_set){
                 return 0;
             }
         }
-    }
 
-    return -1;
+        if(monotonic_ms() - start_ms >= WAIT_TIMEOUT_MS){
+            return -1;
+        }
+    }
 }
 
-uint Wait_Write_Ready(uint bus, uint dev, uint func){
-    byte flag;
-    int cnt = 0;
+static int wait_read_ready_dev(struct pci_dev *pdev){
+    return wait_ctrl_flag(pdev, READ_BIT_FLAG, 1);
+}
 
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+int Wait_Read_Ready(uint domain, uint bus, uint dev, uint func){
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
+    int rc = wait_read_ready_dev(pdev);
+    pci_free_dev(pdev);
+    return rc;
+}
 
-    for(;cnt < 20000; cnt++){
-        for(
-            flag = pci_read_byte(pdev, ASM_REG_CTRL);;
-            cnt++, flag = pci_read_byte(pdev, ASM_REG_CTRL)
-        ){
-            if(flag == 0xFF){
-                if(++cnt >= 10)
-                    return -2;
-            }
+static int wait_write_ready_dev(struct pci_dev *pdev){
+    return wait_ctrl_flag(pdev, WRITE_BIT_FLAG, 0);
+}
 
-            if(flag & WRITE_BIT_FLAG)
-                break;
-
-            flag = pci_read_byte(pdev, ASM_REG_CTRL);
-            if(!(flag & WRITE_BIT_FLAG)){
-                return 0;
-            }
-        }
+int Wait_Write_Ready(uint domain, uint bus, uint dev, uint func){
+    if(!pacc){
+        return -1;
     }
-
-    return -1;
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
+    if(!pdev){
+        return -1;
+    }
+    int rc = wait_write_ready_dev(pdev);
+    pci_free_dev(pdev);
+    return rc;
 }
 
 static uint32_t ComputeInternalRegister(byte b0, byte b1, byte b2){
@@ -155,54 +235,70 @@ static uint32_t ComputeInternalRegister(byte b0, byte b1, byte b2){
     );
 }
 
-uint ReadCMD(
-    uint bus, uint dev, uint func, struct AsmPacket *outPacket
+int ReadCMD(
+    uint domain, uint bus, uint dev, uint func, struct AsmPacket *outPacket
 ){
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+    if(!pacc || !outPacket){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
 
     outPacket->data1 = pci_read_long(pdev, ASM_REG_REGDAT_OUT1);
     outPacket->data2 = pci_read_long(pdev, ASM_REG_REGDAT_OUT2);
-    pci_write_byte(pdev, ASM_REG_CTRL, READ_BIT_FLAG);
-    return 0;
+    int ok = pci_write_byte(pdev, ASM_REG_CTRL, READ_BIT_FLAG);
+    pci_free_dev(pdev);
+    return ok ? 0 : -1;
 }
 
-static inline void __attribute__((always_inline)) AsmCmd(
+static inline int __attribute__((always_inline)) AsmCmd(
     struct pci_dev *pdev,
     uint reg, uint data, uint type
 ){
-    pci_write_long(pdev, ASM_REG_REGSEL, reg);
-    pci_write_long(pdev, ASM_REG_REGDAT_IN, data);
-    pci_write_byte(pdev, ASM_REG_CTRL, type);
+    if(!pci_write_long(pdev, ASM_REG_REGSEL, reg)) return -1;
+    if(!pci_write_long(pdev, ASM_REG_REGDAT_IN, data)) return -1;
+    if(!pci_write_byte(pdev, ASM_REG_CTRL, type)) return -1;
+    return 0;
 }
 
-uint WriteCmdALL(
-    uint bus, uint dev, uint func,
-    byte cmd_reg_b0, byte cmd_reg_b1, byte cmd_reg_b2,
+int WriteCmdALL(
+    uint domain, uint bus, uint dev, uint func,
+    uint cmd_reg_b0, uint cmd_reg_b1, uint cmd_reg_b2,
     uint cmd_dat0, uint cmd_dat1, uint cmd_dat2
 ){
-    struct pci_dev *pdev = pci_get_dev(pacc, 0, bus, dev, func);
+    if(!pacc){
+        return -1;
+    }
+    struct pci_dev *pdev = pci_get_dev(pacc, (int)domain, (int)bus, (int)dev, (int)func);
     if(!pdev){
         return -1;
     }
 
-    uint32_t reg = ComputeInternalRegister(cmd_reg_b0, cmd_reg_b1, cmd_reg_b2);
+    uint32_t reg = ComputeInternalRegister(
+        (byte)cmd_reg_b0, (byte)cmd_reg_b1, (byte)cmd_reg_b2
+    );
 
     int rc;
-    if((rc = Wait_Write_Ready(bus, dev, func)) < 0){
+    if((rc = wait_write_ready_dev(pdev)) < 0){
         DPRINTF("Wait_Write_Ready failed! (rc=%d)\n", rc);
+        pci_free_dev(pdev);
         return rc;
     }
 
-    AsmCmd(pdev, reg, cmd_dat0, WRITE_BIT_FLAG);
+    if((rc = AsmCmd(pdev, reg, cmd_dat0, WRITE_BIT_FLAG)) < 0){
+        pci_free_dev(pdev);
+        return rc;
+    }
 
-    if((rc = Wait_Write_Ready(bus, dev, func)) < 0){
+    if((rc = wait_write_ready_dev(pdev)) < 0){
         DPRINTF("Wait_Write_Ready failed (awaiting first command)! (rc=%d)\n", rc);
+        pci_free_dev(pdev);
         return rc;
     }
 
-    AsmCmd(pdev, cmd_dat1, cmd_dat2, WRITE_BIT_FLAG);
-    return 0;
+    rc = AsmCmd(pdev, cmd_dat1, cmd_dat2, WRITE_BIT_FLAG);
+    pci_free_dev(pdev);
+    return rc;
 }
