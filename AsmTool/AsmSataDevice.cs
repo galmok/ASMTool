@@ -56,9 +56,7 @@ namespace AsmTool
 		public static readonly uint[] SataPids = { 0x1062, 0x1064, 0x1164, 0x1165, 0x1166 };
 
 		private readonly IAsmIO io;
-		private readonly uint bus;
-		private readonly uint dev;
-		private readonly uint func;
+		private readonly PCIAddress addr;
 
 		private uint baseAddr;
 		private uint handle;
@@ -67,9 +65,7 @@ namespace AsmTool
 
 		public AsmSataDevice(IAsmIO io, PCIAddress addr) {
 			this.io = io;
-			this.bus = addr.Bus;
-			this.dev = addr.Device;
-			this.func = addr.Function;
+			this.addr = addr;
 		}
 
 		/// <summary>
@@ -78,8 +74,20 @@ namespace AsmTool
 		/// </summary>
 		public static AsmSataDevice? TryCreate(IAsmIO io) {
 			var prb = new Prober(io);
-			if (prb.FindByProductList(SataPids, VID_ASMEDIA, out PCIAddress addr, out uint pid)) {
-				Console.WriteLine($"Found ASM116x SATA controller (bus {addr.Bus:X}, dev {addr.Device:X}, func {addr.Function:X}, pid {pid:X4})");
+			foreach (var dev in prb.FindByVendor(Prober.VID_ASMEDIA)) {
+				uint pid = dev.DeviceId;
+				bool isSata = false;
+				foreach (uint p in SataPids) {
+					if (p == pid) {
+						isSata = true;
+						break;
+					}
+				}
+				if (!isSata) {
+					continue;
+				}
+				PCIAddress addr = dev.Address;
+				Console.WriteLine($"Found ASM116x SATA controller ({addr}, pid {pid:X4})");
 				return new AsmSataDevice(io, addr);
 			}
 			return null;
@@ -95,10 +103,10 @@ namespace AsmTool
 				return;
 			}
 
-			uint bar0 = io.PCI_Read_DWORD(bus, dev, func, 0x10);
+			uint bar0 = io.PCI_Read_DWORD(addr, 0x10);
 			baseAddr = bar0 & 0xFFFFFFF0u;
 			if (baseAddr == 0) {
-				throw new Exception($"SATA controller BAR0 is not mapped (bus {bus:X}, dev {dev:X}, func {func:X})");
+				throw new Exception($"SATA controller BAR0 is not mapped ({addr})");
 			}
 
 			handle = io.MapAsmIO(baseAddr + REG_WINDOW_OFFSET, REG_WINDOW_SIZE);
@@ -172,10 +180,10 @@ namespace AsmTool
 		/// PCI command register (memory space + bus master).
 		/// </summary>
 		private void WaitGrant() {
-			byte offset = io.PCI_Read_BYTE(bus, dev, func, 0x34);
+			byte offset = io.PCI_Read_BYTE(addr, 0x34);
 
 			while (true) {
-				byte v = io.PCI_Read_BYTE(bus, dev, func, offset);
+				byte v = io.PCI_Read_BYTE(addr, offset);
 				if (v == 1) {
 					offset = (byte)(offset + 4);
 					break;
@@ -184,16 +192,16 @@ namespace AsmTool
 					return;
 				}
 				offset++;
-				v = io.PCI_Read_BYTE(bus, dev, func, offset);
+				v = io.PCI_Read_BYTE(addr, offset);
 				offset = v;
 			}
 
-			byte w = io.PCI_Read_BYTE(bus, dev, func, offset);
+			byte w = io.PCI_Read_BYTE(addr, offset);
 			if ((w & 3) == 0) {
 				return;
 			}
-			io.PCI_Write_BYTE(bus, dev, func, offset, (byte)(w & 0xFC));
-			io.PCI_Write_BYTE(bus, dev, func, 4, 6);
+			io.PCI_Write_BYTE(addr, offset, (byte)(w & 0xFC));
+			io.PCI_Write_BYTE(addr, 4, 6);
 		}
 
 		/// <summary>
@@ -559,7 +567,7 @@ namespace AsmTool
 		public string? ReadActiveVersion() {
 			byte[] vb = new byte[AsmSataFwVersion.VersionLen];
 			for (int i = 0; i < vb.Length; i++) {
-				vb[i] = io.PCI_Read_BYTE(bus, dev, func, ActiveVersionCfgOffset + (uint)i);
+				vb[i] = io.PCI_Read_BYTE(addr, ActiveVersionCfgOffset + (uint)i);
 			}
 
 			bool allZero = true, allFf = true;

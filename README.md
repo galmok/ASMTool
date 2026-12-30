@@ -12,8 +12,21 @@ The firmware updater can internally read the firmware, but it doesn't offer a wa
 
 # How to use
 ## Linux
-```gcc -shared -o libAsmIoLinux.so -fPIC Linux/AsmIOLinux.c```
-Place the resulting `.so` file next to the ASMTool executable (obtained by building this project)
+Requires the .NET 8 SDK, a C compiler, and `libpci` development files (`libpci-dev` on Debian/Ubuntu, `pciutils-devel` on Fedora, `sys-apps/pciutils` on Gentoo).
+
+Build with CMake (recommended):
+```sh
+cmake -B build
+cmake --build build
+```
+The resulting `AsmTool` binary and `libAsmIoLinux.so` will be placed in `build/AsmTool/net8.0/`.
+
+Alternatively, build the native library manually and place it next to the `AsmTool` executable (built with `dotnet build AsmTool/AsmTool.csproj`):
+```sh
+gcc -shared -fPIC -o libAsmIoLinux.so AsmTool/Linux/AsmIOLinux.c -lpci
+```
+
+Run tests with `dotnet test` (or `ctest --test-dir build`). Hardware access commands require root (`sudo`).
 
 ## Windows
 You'll need `AsmIo.sys` (for 32bit Windows) or `AsmIo64.sys` (for 64bit Windows).
@@ -26,35 +39,25 @@ For SATA controllers (ASM116x) the `asmiodll.dll` / `AsmIo.sys` shipped with the
 Place all files next to the ASMTool executable (obtained by building this project)
 
 ## Commands
-
-Run the executable with a command. The controller family (SATA / USB) is auto-detected.
-
-| Command | Description |
-|---------|-------------|
-| `flash_read [out.bin]` | Dump the SPI flash firmware. Works on both SATA (ASM116x) and USB (ASM2142/3142) controllers. Defaults to `dump.bin`. |
-| `flash_info` | Print the detected SATA flash chip (name, JEDEC ID, capacity) and the firmware version read from the flash. SATA (ASM116x) only. |
-| `rom_version <firmware.rom>` | Print the firmware version embedded in a SATA ROM image file. No driver or admin rights required. |
-| `fw_info <firmware.rom>` | Inspect a USB firmware image. |
-| `fw_set_type <firmware.rom> <2142\|3142>` | Patch the chip type of a USB firmware image. |
-| `mem_read` | Dump 128 KB of USB controller memory to `mem.bin`. |
-
-The SATA firmware version is reported as `YYMMDD-build-rev` (for example `241025-0000-05`).
-
-Examples:
-
+```sh
+AsmTool list                                            # List detected ASMedia controllers (USB and SATA)
+AsmTool flash_info                                      # Show flash chip, stored and running firmware versions
+AsmTool flash_read [output.bin]                         # Dump SPI flash firmware (default: dump.bin)
+AsmTool flash_write <firmware.bin> [--force] [--reset]  # Write and verify SPI flash firmware (USB only)
+AsmTool mem_read [output.bin]                           # Dump 8051 RAM (default: mem.bin)
+AsmTool fw_info <firmware.bin>                          # Inspect firmware image (and live chip rev if privileged)
+AsmTool fw_set_type <firmware.bin> <2142|3142|3242> [output.bin]  # Patch chip type and recompute checksums/CRC-32s
+AsmTool rom_version <firmware.rom>                      # Print the firmware version of a SATA ROM image
+AsmTool rom_check <firmware.rom>                        # Validate the checksums of a SATA ROM image
 ```
-# Detect the flash chip and firmware version on a SATA controller
-ASMTool flash_info
 
-# Print the firmware version of a ROM file (no driver / admin needed)
-ASMTool rom_version ASM1166_10250005.ROM
+`flash_info` and `flash_read` work on both families; the SATA (ASM106x/ASM116x) family is scanned first when no device is selected. `flash_info` on SATA prints the flash chip and the version stored in the flash, plus the version the controller reports as *running* - the two differ when the controller falls back to its built-in firmware because the flash image fails its checksum. SATA firmware versions are reported as `YYMMDD-build-rev` (for example `241025-0000-05`).
 
-# Dump the full SPI flash from a SATA controller
-ASMTool flash_read sata.bin
+Use `-d <[domain:]bus:dev.func>` (e.g. `-d 06:00.0`) to select a specific controller when multiple ASMedia devices are present.
 
-# Dump the firmware from a USB controller
-ASMTool flash_read usb_dump.bin
-```
+`flash_write` validates the image checksums/CRC-32s and controller chip type before unlocking flash (pass `--force` to override). Always dump a backup with `flash_read` before flashing. Pass `--reset` to soft-reset the 8051 core after writing, or reboot/power-cycle to load the new firmware.
+
+`rom_version` and `rom_check` work on ROM image files only - no driver, controller or admin rights required. `rom_check` verifies every checksum an ASM1166 image carries; an image whose program CRC in the header (offset `0x11C`) was not recomputed after patching will be rejected by the controller, and `rom_check` reports exactly that.
 
 # How to contribute?
 You can either extend this program and add new functionality, or
