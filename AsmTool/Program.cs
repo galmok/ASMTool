@@ -27,6 +27,10 @@ namespace AsmTool
 				RunRomVersion(args);
 				return;
 			}
+			if (cmd == "rom_check") {
+				RunRomCheck(args);
+				return;
+			}
 
 			IAsmIO io = AsmIOFactory.GetAsmIO();
 
@@ -176,11 +180,31 @@ namespace AsmTool
 			Console.WriteLine($"Firmware version: {ver}");
 		}
 
+		static void RunRomCheck(string[] args) {
+			if (args.Length < 2) {
+				Console.Error.WriteLine("Usage: AsmTool rom_check <firmware.rom>");
+				return;
+			}
+			string file = args[1];
+			if (!File.Exists(file)) {
+				Console.Error.WriteLine($"File not found: {file}");
+				return;
+			}
+
+			byte[] data = File.ReadAllBytes(file);
+			Console.WriteLine($"Checking ROM image: {file}");
+			int problems = AsmSataRomCheck.Check(data, Console.Out);
+			if (problems != 0) {
+				Environment.ExitCode = 1;
+			}
+		}
+
 		static void PrintUsage() {
 			Console.WriteLine("Usage:");
 			Console.WriteLine("  AsmTool [flash_read [out.bin]]       Dump the SPI flash firmware (SATA or USB)");
 			Console.WriteLine("  AsmTool flash_info                   Show the SATA flash chip / capacity / firmware version");
 			Console.WriteLine("  AsmTool rom_version <firmware.rom>   Print the firmware version of a SATA ROM file (no driver needed)");
+			Console.WriteLine("  AsmTool rom_check <firmware.rom>     Validate the checksums of a SATA ROM image (no driver needed)");
 			Console.WriteLine("  AsmTool fw_info <firmware.rom>       Inspect a USB firmware image");
 			Console.WriteLine("  AsmTool fw_set_type <rom> <2142|3142>  Patch the chip type of a USB firmware");
 			Console.WriteLine("  AsmTool mem_read                     Dump 128 KB of USB controller memory to mem.bin");
